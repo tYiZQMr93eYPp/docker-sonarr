@@ -1,0 +1,209 @@
+name: Build latest
+
+# Builds the latest stable Sonarr v4 release plus the TmdbId patch from the fork, packages it into the
+# linuxserver.io-style image from this repo and pushes the `latest` tag (linux/amd64) to Docker Hub.
+# Like linuxserver/docker-sonarr, a new image is only built for a new release of the v4-stable channel.
+#
+# Required repository secrets: DOCKERHUB_USERNAME, DOCKERHUB_TOKEN
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Build even if this release is already built"
+        type: boolean
+        default: false
+      push:
+        description: "Push the image to Docker Hub (disable for a dry run)"
+        type: boolean
+        default: true
+
+concurrency:
+  group: build-latest
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: Sonarr/Sonarr
+  SONARR_CHANNEL: v4-stable
+  SONARR_REPO: tYiZQMr93eYPp/Sonarr
+  SONARR_FORK_BRANCH: main
+  SONARR_BRANCH: main
+  RUNTIME: linux-musl-x64
+  IMAGE: tyizqmr93eypp/sonarr-tmdb
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - name: Check for a new release
+        id: check
+        shell: bash
+        env:
+          FORCE: ${{ inputs.force }}
+        run: |
+          # Same lookup as linuxserver/docker-sonarr
+          version=$(curl -fsS https://services.sonarr.tv/v1/releases | jq -r "first(.[] | select(.releaseChannel==\"${SONARR_CHANNEL}\") | .version)")
+
+          if ! [[ "$version" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
+            echo "::error::Could not read the ${SONARR_CHANNEL} version, got '${version}'"
+            exit 1
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+          # Every successful build leaves a built-<version> tag in this repo
+          if [ "$FORCE" != "true" ] && git ls-remote --exit-code --tags "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/built-${version}" > /dev/null 2>&1; then
+            echo "Sonarr ${version} is already built, nothing to do"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Building Sonarr ${version}"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: ${{ needs.check.outputs.build == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SONARR_VERSION: ${{ needs.check.outputs.version }}
+      # Scheduled runs always push
+      PUSH: ${{ github.event_name == 'schedule' || inputs.push }}
+    steps:
+      - name: Check out docker-sonarr
+        uses: actions/checkout@v7
+
+      # act (local testing) has no token to clone with, it uses a pre-populated sonarr-src instead
+      - name: Check out Sonarr fork
+        if: ${{ !env.ACT }}
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ env.SONARR_REPO }}
+          ref: ${{ env.SONARR_FORK_BRANCH }}
+          path: sonarr-src
+          fetch-depth: 0
+
+      - name: Rebase onto the release
+        id: rebase
+        working-directory: sonarr-src
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream "$SONARR_BRANCH" "refs/tags/v${SONARR_VERSION}:refs/tags/upstream-v${SONARR_VERSION}"
+
+          # Replay only the fork's own commits (upstream/<branch>..HEAD) onto the release
+          if ! git rebase --onto "refs/tags/upstream-v${SONARR_VERSION}" "upstream/${SONARR_BRANCH}"; then
+            git rebase --abort
+            echo "::error::Rebasing ${SONARR_REPO}@${SONARR_FORK_BRANCH} onto v${SONARR_VERSION} has conflicts, resolve them manually"
+            exit 1
+          fi
+
+          # Follow the release's own framework (.github/workflows/build.yml)
+          framework=$(grep -m1 '^  FRAMEWORK:' .github/workflows/build.yml | awk '{ print $2 }')
+
+          if [ -z "$framework" ]; then
+            echo "::error::Could not read FRAMEWORK from .github/workflows/build.yml"
+            exit 1
+          fi
+
+          echo "framework=$framework" >> "$GITHUB_OUTPUT"
+
+      - name: Cache nuget packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('sonarr-src/**/packages.lock.json', 'sonarr-src/**/*.csproj', 'sonarr-src/**/Directory.*.props') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: sonarr-src/global.json
+
+      - name: Volta
+        uses: volta-cli/action@v5
+
+      # build.sh is Sonarr's own build, backend + frontend + package for a single runtime
+      - name: Build Sonarr
+        working-directory: sonarr-src
+        env:
+          BRANCH: ${{ env.SONARR_BRANCH }}
+          FRAMEWORK: ${{ steps.rebase.outputs.framework }}
+        run: bash ./build.sh --backend --frontend --packages --runtime "$RUNTIME" --framework "$FRAMEWORK"
+
+      - name: Assemble image context
+        shell: bash
+        env:
+          FRAMEWORK: ${{ steps.rebase.outputs.framework }}
+        run: |
+          rm -rf sonarr
+          cp -r "sonarr-src/_artifacts/$RUNTIME/$FRAMEWORK/Sonarr" sonarr
+
+          find sonarr -name "ffprobe" -exec chmod a+x {} \;
+          chmod a+x sonarr/Sonarr
+
+      - name: Build image
+        shell: bash
+        run: |
+          docker build --pull \
+            --platform linux/amd64 \
+            --build-arg VERSION="${SONARR_VERSION}-${{ github.run_number }}" \
+            --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            -t "$IMAGE:latest" .
+
+      - name: Smoke test
+        shell: bash
+        run: |
+          docker run -d --name sonarr-smoke -p 8989:8989 "$IMAGE:latest"
+
+          for i in $(seq 1 60); do
+            if curl -fsS http://localhost:8989/ping; then
+              echo
+              exit 0
+            fi
+            sleep 3
+          done
+
+          echo "::error::Sonarr did not answer /ping"
+          docker logs sonarr-smoke
+          exit 1
+
+      - name: Log in to Docker Hub
+        if: ${{ env.PUSH == 'true' }}
+        shell: bash
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: echo "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
+
+      - name: Push image
+        if: ${{ env.PUSH == 'true' }}
+        run: docker push "$IMAGE:latest"
+
+      - name: Record built release
+        if: ${{ env.PUSH == 'true' }}
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git tag "built-$SONARR_VERSION"
+          git push origin "refs/tags/built-$SONARR_VERSION"
+
+          # Only the latest marker is needed
+          git ls-remote --tags origin 'refs/tags/built-*' | cut -f2 | grep -v "built-$SONARR_VERSION" | while read -r ref; do
+            git push origin ":$ref"
+          done || true

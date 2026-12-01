@@ -5,17 +5,18 @@ FROM ghcr.io/linuxserver/baseimage-alpine:3.24
 # set version label
 ARG BUILD_DATE
 ARG VERSION
-ARG SONARR_VERSION
-LABEL build_version="Linuxserver.io version:- ${VERSION} Build-date:- ${BUILD_DATE}"
-LABEL maintainer="thespad"
+LABEL build_version="Version:- ${VERSION} Build-date:- ${BUILD_DATE}"
+LABEL maintainer="tYiZQMr93eYPp"
 
 # set environment variables
 ENV XDG_CONFIG_HOME="/config/xdg" \
-  SONARR_CHANNEL="v4-stable" \
   SONARR_BRANCH="main" \
   COMPlus_EnableDiagnostics=0 \
   PGGSSENCMODE=disable \
   TMPDIR=/run/sonarr-temp
+
+# Sonarr is built from source by .github/workflows/build.yml into ./sonarr
+COPY sonarr/ /app/sonarr/bin/
 
 RUN \
   echo "**** install packages ****" && \
@@ -24,20 +25,9 @@ RUN \
     krb5-libs \
     sqlite-libs \
     xmlstarlet && \
-  echo "**** install sonarr ****" && \
-  mkdir -p /app/sonarr/bin && \
-  if [ -z ${SONARR_VERSION+x} ]; then \
-    SONARR_VERSION=$(curl -sX GET http://services.sonarr.tv/v1/releases \
-    | jq -r "first(.[] | select(.releaseChannel==\"${SONARR_CHANNEL}\") | .version)"); \
-  fi && \
-  curl -o \
-    /tmp/sonarr.tar.gz -L \
-    "https://services.sonarr.tv/v1/update/${SONARR_BRANCH}/download?version=${SONARR_VERSION}&os=linuxmusl&runtime=netcore&arch=x64" && \
-  tar xzf \
-    /tmp/sonarr.tar.gz -C \
-    /app/sonarr/bin --strip-components=1 && \
-  echo -e "UpdateMethod=docker\nBranch=${SONARR_BRANCH}\nPackageVersion=${VERSION:-LocalBuild}\nPackageAuthor=[linuxserver.io](https://linuxserver.io)" > /app/sonarr/package_info && \
-  printf "Linuxserver.io version: ${VERSION}\nBuild-date: ${BUILD_DATE}" > /build_version && \
+  echo "**** configure sonarr ****" && \
+  printf 'UpdateMethod=docker\nBranch=%s\nPackageVersion=%s\nPackageAuthor=[tYiZQMr93eYPp](https://github.com/tYiZQMr93eYPp/docker-sonarr)\n' "${SONARR_BRANCH}" "${VERSION:-LocalBuild}" > /app/sonarr/package_info && \
+  printf "Version: ${VERSION}\nBuild-date: ${BUILD_DATE}" > /build_version && \
   echo "**** cleanup ****" && \
   rm -rf \
     /app/sonarr/bin/Sonarr.Update \

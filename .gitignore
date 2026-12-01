@@ -42,3 +42,6 @@ Network Trash Folder
 Temporary Items
 .apdisk
 .jenkins-external
+# Built Sonarr output, assembled by .github/workflows/build.yml
+/sonarr/
+/sonarr-src/
