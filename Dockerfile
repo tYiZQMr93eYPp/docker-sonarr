@@ -5,12 +5,13 @@ FROM ghcr.io/linuxserver/baseimage-alpine:3.24
 # set version label
 ARG BUILD_DATE
 ARG VERSION
+ARG SONARR_BRANCH=main
 LABEL build_version="Version:- ${VERSION} Build-date:- ${BUILD_DATE}"
 LABEL maintainer="tYiZQMr93eYPp"
 
 # set environment variables
 ENV XDG_CONFIG_HOME="/config/xdg" \
-  SONARR_BRANCH="main" \
+  SONARR_BRANCH=${SONARR_BRANCH} \
   COMPlus_EnableDiagnostics=0 \
   PGGSSENCMODE=disable \
   TMPDIR=/run/sonarr-temp

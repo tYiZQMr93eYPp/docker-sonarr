@@ -1,8 +1,11 @@
-name: Build latest
+name: Build
 
-# Builds the latest stable Sonarr v4 release plus the TmdbId patch from the fork, packages it into the
-# linuxserver.io-style image from this repo and pushes the `latest` tag (linux/amd64) to Docker Hub.
-# Like linuxserver/docker-sonarr, a new image is only built for a new release of the v4-stable channel.
+# Builds Sonarr from the fork plus the TmdbId patch, packages it into the linuxserver.io-style image
+# from this repo and pushes it to Docker Hub (linux/amd64):
+#   v4  ->  :latest   latest release of the v4-stable channel, fork branch main
+#   v5  ->  :develop  latest build of the v5-nightly channel,  fork branch develop
+# Like linuxserver/docker-sonarr, an image is only built when its channel has a new version, so a
+# channel without news costs no build minutes. A built-<v4|v5>-<version> tag records what was pushed.
 #
 # Required repository secrets: DOCKERHUB_USERNAME, DOCKERHUB_TOKEN
 
@@ -11,8 +14,13 @@ on:
     - cron: "17 2 * * *"
   workflow_dispatch:
     inputs:
+      channel:
+        description: "Channel to build"
+        type: choice
+        options: [all, v4, v5]
+        default: all
       force:
-        description: "Build even if this release is already built"
+        description: "Build even if this version is already built"
         type: boolean
         default: false
       push:
@@ -21,15 +29,12 @@ on:
         default: true
 
 concurrency:
-  group: build-latest
+  group: build
   cancel-in-progress: false
 
 env:
   UPSTREAM_REPO: Sonarr/Sonarr
-  SONARR_CHANNEL: v4-stable
   SONARR_REPO: tYiZQMr93eYPp/Sonarr
-  SONARR_FORK_BRANCH: main
-  SONARR_BRANCH: main
   RUNTIME: linux-musl-x64
   IMAGE: tyizqmr93eypp/sonarr-tmdb
 
@@ -41,41 +46,62 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      build: ${{ steps.check.outputs.build }}
-      version: ${{ steps.check.outputs.version }}
+      matrix: ${{ steps.check.outputs.matrix }}
     steps:
-      - name: Check for a new release
+      - name: Check for new versions
         id: check
         shell: bash
         env:
           FORCE: ${{ inputs.force }}
+          SELECTED: ${{ inputs.channel || 'all' }}
         run: |
-          # Same lookup as linuxserver/docker-sonarr
-          version=$(curl -fsS https://services.sonarr.tv/v1/releases | jq -r "first(.[] | select(.releaseChannel==\"${SONARR_CHANNEL}\") | .version)")
+          # Same release lookup as linuxserver/docker-sonarr
+          releases=$(curl -fsS https://services.sonarr.tv/v1/releases)
+          matrix='[]'
 
-          if ! [[ "$version" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
-            echo "::error::Could not read the ${SONARR_CHANNEL} version, got '${version}'"
-            exit 1
-          fi
+          # key | release channel | fork branch | upstream branch | image tag | upstream workflow with FRAMEWORK | builder
+          for cfg in \
+            "v4|v4-stable|main|main|latest|.github/workflows/build.yml|buildsh" \
+            "v5|v5-nightly|develop|develop|develop|.github/workflows/build_v5.yml|msbuild"
+          do
+            IFS='|' read -r key channel fork_branch upstream_branch tag workflow builder <<< "$cfg"
 
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+            if [ "$SELECTED" != "all" ] && [ "$SELECTED" != "$key" ]; then
+              continue
+            fi
 
-          # Every successful build leaves a built-<version> tag in this repo
-          if [ "$FORCE" != "true" ] && git ls-remote --exit-code --tags "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/built-${version}" > /dev/null 2>&1; then
-            echo "Sonarr ${version} is already built, nothing to do"
-            echo "build=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "Building Sonarr ${version}"
-            echo "build=true" >> "$GITHUB_OUTPUT"
-          fi
+            version=$(jq -r --arg c "$channel" 'first(.[] | select(.releaseChannel==$c) | .version)' <<< "$releases")
+
+            if ! [[ "$version" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
+              echo "::error::Could not read the ${channel} version, got '${version}'"
+              exit 1
+            fi
+
+            if [ "$FORCE" != "true" ] && git ls-remote --exit-code --tags "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/built-${key}-${version}" > /dev/null 2>&1; then
+              echo "${key}: Sonarr ${version} is already built"
+              continue
+            fi
+
+            echo "${key}: building Sonarr ${version}"
+            matrix=$(jq -c --arg key "$key" --arg version "$version" --arg fork_branch "$fork_branch" \
+              --arg upstream_branch "$upstream_branch" --arg tag "$tag" --arg workflow "$workflow" --arg builder "$builder" \
+              '. + [{key: $key, version: $version, fork_branch: $fork_branch, upstream_branch: $upstream_branch, tag: $tag, workflow: $workflow, builder: $builder}]' <<< "$matrix")
+          done
+
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   build:
+    name: build ${{ matrix.key }}
     needs: check
-    if: ${{ needs.check.outputs.build == 'true' }}
+    if: ${{ needs.check.outputs.matrix != '[]' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.check.outputs.matrix) }}
     env:
-      SONARR_VERSION: ${{ needs.check.outputs.version }}
+      SONARR_VERSION: ${{ matrix.version }}
       # Scheduled runs always push
       PUSH: ${{ github.event_name == 'schedule' || inputs.push }}
     steps:
@@ -88,7 +114,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: ${{ env.SONARR_REPO }}
-          ref: ${{ env.SONARR_FORK_BRANCH }}
+          ref: ${{ matrix.fork_branch }}
           path: sonarr-src
           fetch-depth: 0
 
@@ -96,25 +122,29 @@ jobs:
         id: rebase
         working-directory: sonarr-src
         shell: bash
+        env:
+          UPSTREAM_BRANCH: ${{ matrix.upstream_branch }}
+          FORK_BRANCH: ${{ matrix.fork_branch }}
+          WORKFLOW: ${{ matrix.workflow }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
-          git fetch --no-tags upstream "$SONARR_BRANCH" "refs/tags/v${SONARR_VERSION}:refs/tags/upstream-v${SONARR_VERSION}"
+          git fetch --no-tags upstream "$UPSTREAM_BRANCH" "refs/tags/v${SONARR_VERSION}:refs/tags/upstream-v${SONARR_VERSION}"
 
           # Replay only the fork's own commits (upstream/<branch>..HEAD) onto the release
-          if ! git rebase --onto "refs/tags/upstream-v${SONARR_VERSION}" "upstream/${SONARR_BRANCH}"; then
+          if ! git rebase --onto "refs/tags/upstream-v${SONARR_VERSION}" "upstream/${UPSTREAM_BRANCH}"; then
             git rebase --abort
-            echo "::error::Rebasing ${SONARR_REPO}@${SONARR_FORK_BRANCH} onto v${SONARR_VERSION} has conflicts, resolve them manually"
+            echo "::error::Rebasing ${SONARR_REPO}@${FORK_BRANCH} onto v${SONARR_VERSION} has conflicts, resolve them manually"
             exit 1
           fi
 
-          # Follow the release's own framework (.github/workflows/build.yml)
-          framework=$(grep -m1 '^  FRAMEWORK:' .github/workflows/build.yml | awk '{ print $2 }')
+          # Follow the release's own framework
+          framework=$(grep -m1 '^  FRAMEWORK:' "$WORKFLOW" | awk '{ print $2 }')
 
           if [ -z "$framework" ]; then
-            echo "::error::Could not read FRAMEWORK from .github/workflows/build.yml"
+            echo "::error::Could not read FRAMEWORK from ${WORKFLOW}"
             exit 1
           fi
 
@@ -124,9 +154,9 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.nuget/packages
-          key: ${{ runner.os }}-nuget-${{ hashFiles('sonarr-src/**/packages.lock.json', 'sonarr-src/**/*.csproj', 'sonarr-src/**/Directory.*.props') }}
+          key: ${{ runner.os }}-nuget-${{ matrix.key }}-${{ hashFiles('sonarr-src/**/packages.lock.json', 'sonarr-src/**/*.csproj', 'sonarr-src/**/Directory.*.props') }}
           restore-keys: |
-            ${{ runner.os }}-nuget-
+            ${{ runner.os }}-nuget-${{ matrix.key }}-
 
       - name: Setup .NET
         uses: actions/setup-dotnet@v6
@@ -136,38 +166,70 @@ jobs:
       - name: Volta
         uses: volta-cli/action@v5
 
-      # build.sh is Sonarr's own build, backend + frontend + package for a single runtime
-      - name: Build Sonarr
+      # v4: Sonarr's own build.sh does backend, frontend and packaging for one runtime
+      - name: Build Sonarr (v4)
+        if: ${{ matrix.builder == 'buildsh' }}
         working-directory: sonarr-src
         env:
-          BRANCH: ${{ env.SONARR_BRANCH }}
+          BRANCH: ${{ matrix.upstream_branch }}
           FRAMEWORK: ${{ steps.rebase.outputs.framework }}
         run: bash ./build.sh --backend --frontend --packages --runtime "$RUNTIME" --framework "$FRAMEWORK"
+
+      # v5: same steps as Sonarr's .github/actions/build and build_v5.yml, without the artifact uploads
+      - name: Build Sonarr (v5)
+        if: ${{ matrix.builder == 'msbuild' }}
+        working-directory: sonarr-src
+        env:
+          BRANCH: ${{ matrix.upstream_branch }}
+        run: |
+          sed -i'' -e "s/<AssemblyVersion>[0-9.*]\+<\/AssemblyVersion>/<AssemblyVersion>$SONARR_VERSION<\/AssemblyVersion>/g" src/Directory.Build.props
+          sed -i'' -e "s/<AssemblyConfiguration>[\$()A-Za-z-]\+<\/AssemblyConfiguration>/<AssemblyConfiguration>${BRANCH}<\/AssemblyConfiguration>/g" src/Directory.Build.props
+
+          dotnet msbuild -restore src/Sonarr.sln -p:SelfContained=true -p:Configuration=Release -p:Platform=Posix -p:RuntimeIdentifiers="$RUNTIME" -p:EnableWindowsTargeting=true -t:PublishAllRids
+
+          yarn install --frozen-lockfile
+          yarn build
 
       - name: Assemble image context
         shell: bash
         env:
           FRAMEWORK: ${{ steps.rebase.outputs.framework }}
+          BUILDER: ${{ matrix.builder }}
         run: |
           rm -rf sonarr
-          cp -r "sonarr-src/_artifacts/$RUNTIME/$FRAMEWORK/Sonarr" sonarr
+
+          if [ "$BUILDER" = "buildsh" ]; then
+            cp -r "sonarr-src/_artifacts/$RUNTIME/$FRAMEWORK/Sonarr" sonarr
+          else
+            mkdir sonarr
+            cp -r "sonarr-src/_output/$FRAMEWORK/$RUNTIME/publish"/* sonarr/
+            cp -r sonarr-src/_output/UI sonarr/UI
+
+            rm -f sonarr/ServiceUninstall.* sonarr/ServiceInstall.* sonarr/Sonarr.Windows.*
+          fi
 
           find sonarr -name "ffprobe" -exec chmod a+x {} \;
           chmod a+x sonarr/Sonarr
 
       - name: Build image
         shell: bash
+        env:
+          SONARR_BRANCH: ${{ matrix.upstream_branch }}
+          TAG: ${{ matrix.tag }}
         run: |
           docker build --pull \
             --platform linux/amd64 \
             --build-arg VERSION="${SONARR_VERSION}-${{ github.run_number }}" \
+            --build-arg SONARR_BRANCH="$SONARR_BRANCH" \
             --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            -t "$IMAGE:latest" .
+            -t "$IMAGE:$TAG" .
 
       - name: Smoke test
         shell: bash
+        env:
+          TAG: ${{ matrix.tag }}
         run: |
-          docker run -d --name sonarr-smoke -p 8989:8989 "$IMAGE:latest"
+          docker run -d --name sonarr-smoke -p 8989:8989 "$IMAGE:$TAG"
 
           for i in $(seq 1 60); do
             if curl -fsS http://localhost:8989/ping; then
@@ -191,19 +253,23 @@ jobs:
 
       - name: Push image
         if: ${{ env.PUSH == 'true' }}
-        run: docker push "$IMAGE:latest"
+        env:
+          TAG: ${{ matrix.tag }}
+        run: docker push "$IMAGE:$TAG"
 
-      - name: Record built release
+      - name: Record built version
         if: ${{ env.PUSH == 'true' }}
         shell: bash
+        env:
+          KEY: ${{ matrix.key }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          git tag "built-$SONARR_VERSION"
-          git push origin "refs/tags/built-$SONARR_VERSION"
+          git tag "built-${KEY}-${SONARR_VERSION}"
+          git push origin "refs/tags/built-${KEY}-${SONARR_VERSION}"
 
-          # Only the latest marker is needed
-          git ls-remote --tags origin 'refs/tags/built-*' | cut -f2 | grep -v "built-$SONARR_VERSION" | while read -r ref; do
+          # Only the latest marker per channel is needed
+          git ls-remote --tags origin "refs/tags/built-${KEY}-*" | cut -f2 | grep -v "built-${KEY}-${SONARR_VERSION}\$" | while read -r ref; do
             git push origin ":$ref"
           done || true
